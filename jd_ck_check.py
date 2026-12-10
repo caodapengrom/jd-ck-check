@@ -11,10 +11,13 @@
   2. 逐账号双接口交叉校验（GetJDUserInfoUnion 主 + islogin 备）：
        任一接口判有效即视为有效；仅当两个接口都明确失效才判失效；
        网络异常/风控导致的无法判断一律记为「异常」，绝不禁用（防误杀）
-  3. 失效账号自动禁用：
+  3. 失效账号自动禁用（双保险，避免误杀有效 pt_key）：
+       保险A：双接口交叉验证 —— 任一接口判有效即视为有效，仅双接口都确认失效才判失效
+       保险B：连续失效确认 —— 需连续 N 次（默认 2）判失效才真正禁用，首次只记录
        - 单账号条目失效 -> 整条 enabled=false（value 保留，可随时恢复）
        - 多账号条目部分失效 -> 移除失效账号后写回，原值备份到本地文件
        - 多账号条目全部失效 -> 整条 enabled=false
+       - 网络异常/风控导致的"无法判断"一律记为异常，绝不禁用
   4. 企业微信通知：有效、无效都推送（走面板已配置的推送渠道）
   5. 非面板环境可降级为只读检测（直接读 JD_COOKIE 环境变量 / jdCookies.txt）
 
@@ -31,6 +34,7 @@
   JD_COOKIE                  兜底 cookie（非面板模式使用），多账号用 & 分隔
   JD_CK_CHECK_DELAY          账号间检测间隔秒数，默认 0.3（防风控）
   JD_CK_CHECK_DISABLE=0      关闭自动禁用（等同 --no-disable）
+  JD_CK_CHECK_FAIL_THRESHOLD 连续失效几次才禁用，默认 2；设 1 则立即禁用
   JD_CK_CHECK_NOTIFY=0       关闭通知（等同 --no-notify）
   JD_CK_CHECK_NOTIFY_CHANNEL 指定通知渠道名或类型，如 wecom_bot / 我的企业微信
                              不设则用面板默认推送渠道（含你已配好的企业微信）
@@ -61,6 +65,7 @@ UA = (
 URL_INFO = "https://me-api.jd.com/user_new/info/GetJDUserInfoUnion"
 URL_LOGIN = "https://plogin.m.jd.com/cgi-bin/ml/islogin"
 BACKUP_FILE = "jd_ck_disabled_backup.jsonl"
+STATE_FILE = "jd_ck_fail_state.json"   # 连续失效计数（防单次风控误判禁用）
 ENV_NAMES = ("JD_COOKIE", "JD_COOKIES")
 DEBUG = False   # --debug 时打开，打印每个接口的原始返回，便于定位误判
 
@@ -68,6 +73,37 @@ DEBUG = False   # --debug 时打开，打印每个接口的原始返回，便于
 def _dbg(msg):
     if DEBUG:
         print("[debug] " + msg, file=sys.stderr)
+
+
+def _state_path():
+    return os.path.join(os.path.dirname(os.path.abspath(__file__)), STATE_FILE)
+
+
+def account_key(cookie):
+    """账号稳定标识：优先 pt_pin，取不到则用 cookie 前 32 字符。"""
+    m = re.search(r"pt_pin=([^;]+)", cookie) or re.search(r"pin=([^;]+)", cookie)
+    if m:
+        try:
+            return "pin:" + unquote(m.group(1))
+        except Exception:
+            return "pin:" + m.group(1)
+    return "ck:" + (cookie or "")[:32]
+
+
+def load_fail_state():
+    try:
+        with open(_state_path(), "r", encoding="utf-8") as f:
+            return json.load(f)
+    except Exception:
+        return {}
+
+
+def save_fail_state(state):
+    try:
+        with open(_state_path(), "w", encoding="utf-8") as f:
+            json.dump(state, f, ensure_ascii=False, indent=2)
+    except Exception as e:
+        _dbg("保存连续失效状态失败: %s" % e)
 
 
 # ==================================================================
@@ -472,7 +508,12 @@ def build_report(results, total, actions, mode):
     if invalid:
         lines.append("【失效账号】")
         for r in invalid:
-            lines.append("  ❌ %s" % r["name"])
+            cnt = r.get("fail_count")
+            th = r.get("threshold")
+            if cnt and th and cnt < th:
+                lines.append("  ❌ %s（连续失效 %d/%d 次，暂不禁用）" % (r["name"], cnt, th))
+            else:
+                lines.append("  ❌ %s" % r["name"])
         lines.append("")
     if unknown:
         lines.append("【检测异常】")
@@ -485,7 +526,7 @@ def build_report(results, total, actions, mode):
             lines.append("  · " + a)
         lines.append("")
     if invalid:
-        lines.append("说明：只有「两个接口都确认失效」才会被禁用；异常账号已跳过，不会误禁用。")
+        lines.append("说明：仅「双接口确认失效」且「连续失效达阈值」才禁用；首次判失效只记录不禁用。")
     if unknown:
         lines.append("异常账号多为网络抖动/风控，未做禁用；可用 --debug 查看接口原始返回。")
     return "\n".join(lines), valid, invalid, unknown
@@ -550,17 +591,47 @@ def main():
             time.sleep(delay)
 
     invalid = [r for r in results if r["status"] == "invalid"]
+    valid = [r for r in results if r["status"] == "valid"]
 
-    # 执行禁用
+    # —— 连续失效确认：只有连续 N 次被判失效才真正禁用 ——
+    # 阈值默认 2（即首次判失效只记一次、不禁用；下次仍失效才禁用）。
+    # 设 JD_CK_CHECK_FAIL_THRESHOLD=1 可关掉这个缓冲（立即禁用）。
+    try:
+        threshold = max(1, int(os.environ.get("JD_CK_CHECK_FAIL_THRESHOLD", "2")))
+    except ValueError:
+        threshold = 2
+    state = load_fail_state()
+    pending = []      # 本轮失效但未达阈值，暂不禁用
+    confirmed = []    # 连续失效已达阈值，可以禁用
+    for r in invalid:
+        key = account_key(r["cookie"])
+        cnt = int(state.get(key, 0)) + 1
+        state[key] = cnt
+        r["fail_count"] = cnt
+        r["threshold"] = threshold
+        if cnt >= threshold:
+            confirmed.append(r)
+        else:
+            pending.append(r)
+            _dbg("%s 连续失效 %d/%d，未达阈值，暂不禁用" % (r["name"], cnt, threshold))
+    # 有效的账号清零计数（Cookie 恢复后重新计数）
+    for r in valid:
+        key = account_key(r["cookie"])
+        if key in state:
+            state.pop(key, None)
+    if invalid or valid:
+        save_fail_state(state)
+
+    # 执行禁用（仅对连续失效达阈值的账号）
     actions = []
     want_disable = (
         not args.no_disable
         and os.environ.get("JD_CK_CHECK_DISABLE", "1").strip().lower() not in ("0", "false", "off")
         and mode == "panel"
     )
-    if invalid and want_disable:
+    if confirmed and want_disable:
         by_env = {}
-        for r in invalid:
+        for r in confirmed:
             by_env.setdefault(r["env_id"], []).append(r["cookie"])
         targets = []
         for rec in env_records:
@@ -591,7 +662,11 @@ def main():
             "unknown": len(unknown_list),
             "mode": mode,
             "results": [
-                {k: r[k] for k in ("index", "name", "nickname", "status", "env_id")}
+                dict(
+                    {k: r.get(k) for k in ("index", "name", "nickname", "status", "env_id")},
+                    **({"fail_count": r["fail_count"], "threshold": r["threshold"]}
+                       if r["status"] == "invalid" else {})
+                )
                 for r in results
             ],
             "actions": actions,
