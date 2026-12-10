@@ -8,6 +8,9 @@
 
 - 读取面板环境变量 `JD_COOKIE`（兼容青龙多账号 `&` 分隔格式）
 - 逐账号双接口校验有效性：`me-api.jd.com/GetJDUserInfoUnion` 主接口 + `plogin.m.jd.com/islogin` 备用接口
+- 失效判定（双保险，避免把有效 Cookie 误禁用）：
+  - 双接口交叉验证：`me-api` + `islogin`，任一接口判有效即视为有效，仅两个接口都确认失效才判失效
+  - 连续失效确认：需连续 2 次判失效才真正禁用（首次只记录不禁用），抗机房 IP 临时风控误判
 - 失效自动禁用（通过面板 API）：
   - 多账号条目部分失效 → 移除失效账号后写回，原值备份到本地 `jd_ck_disabled_backup.jsonl`
   - 整个条目全部失效 → 整条设为 `enabled=false`（值保留，可随时恢复）
@@ -50,6 +53,7 @@ python3 jd_ck_check.py                 # 检测 + 禁用 + 通知
 python3 jd_ck_check.py --dry-run       # 只预览，不改动、不通知（首次建议先跑这个）
 python3 jd_ck_check.py --no-disable    # 只检测 + 通知，不改环境变量
 python3 jd_ck_check.py --json          # JSON 输出
+python3 jd_ck_check.py --debug         # 打印各接口原始返回，定位误判
 ```
 
 ## 可选环境变量
@@ -59,6 +63,7 @@ python3 jd_ck_check.py --json          # JSON 输出
 | `JD_COOKIE` | Cookie 内容（面板里配置即可，多账号用 `&` 分隔） |
 | `JD_CK_CHECK_DELAY` | 账号间检测间隔秒数，默认 `0.3` |
 | `JD_CK_CHECK_DISABLE=0` | 关闭自动禁用 |
+| `JD_CK_CHECK_FAIL_THRESHOLD` | 连续失效几次才禁用，默认 `2`；设 `1` 则立即禁用 |
 | `JD_CK_CHECK_NOTIFY=0` | 关闭通知 |
 | `JD_CK_CHECK_NOTIFY_CHANNEL` | 指定通知渠道，如 `wecom_bot`；不设则广播到默认推送渠道 |
 | `WECOM_WEBHOOK_URL` | 非面板环境下直发企业微信机器人 |
