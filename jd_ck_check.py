@@ -8,7 +8,9 @@
 
 能力：
   1. 通过面板 API 读取所有 JD_COOKIE 环境变量（兼容青龙多账号 & 分隔格式）
-  2. 逐账号双接口校验有效性（GetJDUserInfoUnion 主 + islogin 备）
+  2. 逐账号双接口交叉校验（GetJDUserInfoUnion 主 + islogin 备）：
+       任一接口判有效即视为有效；仅当两个接口都明确失效才判失效；
+       网络异常/风控导致的无法判断一律记为「异常」，绝不禁用（防误杀）
   3. 失效账号自动禁用：
        - 单账号条目失效 -> 整条 enabled=false（value 保留，可随时恢复）
        - 多账号条目部分失效 -> 移除失效账号后写回，原值备份到本地文件
@@ -23,6 +25,7 @@
   python3 jd_ck_check.py --no-notify     # 不推送通知
   python3 jd_ck_check.py --json          # JSON 格式报告
   python3 jd_ck_check.py --quiet         # 只打印失效/异常账号
+  python3 jd_ck_check.py --debug         # 打印各接口原始返回，定位误判原因
 
 可选环境变量：
   JD_COOKIE                  兜底 cookie（非面板模式使用），多账号用 & 分隔
@@ -59,6 +62,12 @@ URL_INFO = "https://me-api.jd.com/user_new/info/GetJDUserInfoUnion"
 URL_LOGIN = "https://plogin.m.jd.com/cgi-bin/ml/islogin"
 BACKUP_FILE = "jd_ck_disabled_backup.jsonl"
 ENV_NAMES = ("JD_COOKIE", "JD_COOKIES")
+DEBUG = False   # --debug 时打开，打印每个接口的原始返回，便于定位误判
+
+
+def _dbg(msg):
+    if DEBUG:
+        print("[debug] " + msg, file=sys.stderr)
 
 
 # ==================================================================
@@ -80,20 +89,37 @@ def _http_get(url, cookie, referer, host=None, timeout=12):
         return resp.read().decode("utf-8", "ignore")
 
 
+def _parse_json_loose(body):
+    """兼容纯 JSON 与 JSONP（如 GetJDUserInfoUnion({...})）两种响应。"""
+    body = (body or "").strip()
+    if not body.startswith("{"):
+        s, e = body.find("{"), body.rfind("}")
+        if s >= 0 and e > s:
+            body = body[s:e + 1]
+    try:
+        return json.loads(body)
+    except Exception:
+        return None
+
+
 def check_by_info(cookie):
-    """主接口，返回 (status, nickname)；无法判断返回 None。"""
+    """主接口 me-api，返回 (status, nickname)；无法判断返回 None。"""
     try:
         body = _http_get(
             URL_INFO, cookie,
             "https://home.m.jd.com/myJd/newhome.action?sceneval=2&ufc=&",
             host="me-api.jd.com",
         )
-        data = json.loads(body)
-    except Exception:
+        _dbg("info 原始返回: %s" % body[:300])
+        data = _parse_json_loose(body)
+    except Exception as e:
+        _dbg("info 请求异常: %s" % e)
         return None
     if not isinstance(data, dict) or "retcode" not in data:
+        _dbg("info 无 retcode，判为无法判断")
         return None
-    if str(data.get("retcode")) == "0":
+    rc = str(data.get("retcode"))
+    if rc == "0":
         nickname = ""
         try:
             nickname = data["data"]["userInfo"]["baseInfo"]["nickname"] or ""
@@ -104,16 +130,34 @@ def check_by_info(cookie):
             if m:
                 nickname = unquote(m.group(1))
         return ("valid", nickname)
-    return ("invalid", "")
+    # 只有明确的"未登录"信号才判失效；其它 retcode 交给备用接口，避免误杀
+    if rc in ("1001", "99") or data.get("msg") in ("not login", "Not Login"):
+        return ("invalid", "")
+    _dbg("info retcode=%s 非明确失效信号，交给备用接口" % rc)
+    return None
 
 
 def check_by_login(cookie):
-    """备用接口，返回 (status, nickname)；无法判断返回 None。"""
+    """备用接口 islogin，返回 (status, nickname)；无法判断返回 None。"""
     try:
         body = _http_get(URL_LOGIN, cookie, "https://h5.m.jd.com/", timeout=10)
-    except Exception:
+        _dbg("islogin 原始返回: %s" % body[:200])
+    except Exception as e:
+        _dbg("islogin 请求异常: %s" % e)
         return None
-    text = body.strip().strip('"').strip("'")
+    text = (body or "").strip()
+    # 新版返回 JSON：{"islogin":"1"} 或 {"islogin":1}  —— 之前当成纯文本解析是误判主因之一
+    if text.startswith("{"):
+        data = _parse_json_loose(text)
+        if isinstance(data, dict) and "islogin" in data:
+            flag = str(data.get("islogin"))
+            if flag == "1":
+                return ("valid", "")
+            if flag == "0":
+                return ("invalid", "")
+        return None
+    # 老版返回纯文本 "1" / "0"（可能带引号）
+    text = text.strip('"').strip("'")
     if text == "1":
         return ("valid", "")
     if text == "0":
@@ -122,12 +166,21 @@ def check_by_login(cookie):
 
 
 def check_one(cookie):
-    result = check_by_info(cookie)
-    if result is not None:
-        return result
-    result = check_by_login(cookie)
-    if result is not None:
-        return result
+    """
+    双接口交叉验证，原则：宁可放过，不可误杀。
+      - 任一接口判有效  -> valid
+      - 两个接口都明确判失效 -> invalid（才允许触发禁用）
+      - 其余情况（网络异常/单方失效/无法判断）-> unknown，绝不触发禁用
+    """
+    r1 = check_by_info(cookie)
+    r2 = check_by_login(cookie)
+    _dbg("交叉验证: info=%s | islogin=%s" % (r1, r2))
+    statuses = [r[0] for r in (r1, r2) if r is not None]
+    if "valid" in statuses:
+        chosen = r1 if (r1 and r1[0] == "valid") else r2
+        return ("valid", chosen[1])
+    if len(statuses) == 2 and all(s == "invalid" for s in statuses):
+        return ("invalid", "")
     return ("unknown", "")
 
 
@@ -431,8 +484,10 @@ def build_report(results, total, actions, mode):
         for a in actions:
             lines.append("  · " + a)
         lines.append("")
-    if invalid or unknown:
-        lines.append("请重新获取 Cookie 并在面板更新。")
+    if invalid:
+        lines.append("说明：只有「两个接口都确认失效」才会被禁用；异常账号已跳过，不会误禁用。")
+    if unknown:
+        lines.append("异常账号多为网络抖动/风控，未做禁用；可用 --debug 查看接口原始返回。")
     return "\n".join(lines), valid, invalid, unknown
 
 
@@ -444,7 +499,11 @@ def main():
     parser.add_argument("--dry-run", action="store_true", help="只预览，不禁用、不通知")
     parser.add_argument("--no-disable", action="store_true", help="不改动环境变量")
     parser.add_argument("--no-notify", action="store_true", help="不推送通知")
+    parser.add_argument("--debug", action="store_true", help="打印各接口原始返回，用于定位误判")
     args = parser.parse_args()
+
+    global DEBUG
+    DEBUG = args.debug
 
     client = DaidaiClient()
     mode = "panel" if client.available else "local"
