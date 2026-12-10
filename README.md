@@ -1,2 +1,56 @@
 # jd-ck-check
-京东 Cookie 有效性检测 + 失效自动禁用 + 企业微信通知（呆呆面板订阅）
+
+京东 Cookie（jdck）有效性检测 + 失效自动禁用 + 企业微信通知，专为**呆呆面板 / 青龙面板**设计。
+
+纯 Python 标准库，无需 `pip install` 任何依赖。
+
+## 功能
+
+- 读取面板环境变量 `JD_COOKIE`（兼容青龙多账号 `&` 分隔格式）
+- 逐账号双接口校验有效性：`me-api.jd.com/GetJDUserInfoUnion` 主接口 + `plogin.m.jd.com/islogin` 备用接口
+- 失效自动禁用（通过面板 API）：
+  - 多账号条目部分失效 → 移除失效账号后写回，原值备份到本地 `jd_ck_disabled_backup.jsonl`
+  - 整个条目全部失效 → 整条设为 `enabled=false`（值保留，可随时恢复）
+- 企业微信通知：有效、无效都推送（走面板已配置的推送渠道）
+- 退出码：`0` 全有效 / `1` 有失效或异常 / `2` 未读到 Cookie
+
+## 呆呆面板订阅配置
+
+在「订阅管理」新建订阅：
+
+- **仓库地址**：`https://github.com/caodapengrom/jd-ck-check`
+- **白名单**：`jd_ck_check.py`
+- 脚本头部已声明 `# cron: 0 8 * * *`（每天 08:00），拉取后会自动建成定时任务
+
+拉下来的脚本默认会执行「检测 + 禁用 + 通知」。
+
+## 手动运行
+
+```bash
+python3 jd_ck_check.py                 # 检测 + 禁用 + 通知
+python3 jd_ck_check.py --dry-run       # 只预览，不改动、不通知（首次建议先跑这个）
+python3 jd_ck_check.py --no-disable    # 只检测 + 通知，不改环境变量
+python3 jd_ck_check.py --json          # JSON 输出
+```
+
+## 可选环境变量
+
+| 变量 | 说明 |
+|---|---|
+| `JD_COOKIE` | Cookie 内容（面板里配置即可，多账号用 `&` 分隔） |
+| `JD_CK_CHECK_DELAY` | 账号间检测间隔秒数，默认 `0.3` |
+| `JD_CK_CHECK_DISABLE=0` | 关闭自动禁用 |
+| `JD_CK_CHECK_NOTIFY=0` | 关闭通知 |
+| `JD_CK_CHECK_NOTIFY_CHANNEL` | 指定通知渠道，如 `wecom_bot`；不设则广播到默认推送渠道 |
+| `WECOM_WEBHOOK_URL` | 非面板环境下直发企业微信机器人 |
+
+## 通知效果
+
+- 有失效/异常：标题 `❌ 京东Cookie检测：N 失效 / M 异常`
+- 全部有效：标题 `✅ 京东Cookie检测：N 个账号全部有效`
+
+正文含逐账号明细和禁用动作记录。
+
+## 安全
+
+脚本内不含任何真实 Cookie 或凭据。它读取的是面板运行时注入的环境变量，不会把 Cookie 写回仓库或日志。
