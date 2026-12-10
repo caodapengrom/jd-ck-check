@@ -1,0 +1,568 @@
+#!/usr/bin/env python3
+# -*- coding: utf-8 -*-
+# cron: 0 8 * * *
+"""
+京东 Cookie(jdck) 有效性检测 + 失效禁用 + 企业微信通知（呆呆面板版）
+================================================================================
+运行在呆呆面板定时任务里，纯标准库，无需 pip 依赖。
+
+能力：
+  1. 通过面板 API 读取所有 JD_COOKIE 环境变量（兼容青龙多账号 & 分隔格式）
+  2. 逐账号双接口校验有效性（GetJDUserInfoUnion 主 + islogin 备）
+  3. 失效账号自动禁用：
+       - 单账号条目失效 -> 整条 enabled=false（value 保留，可随时恢复）
+       - 多账号条目部分失效 -> 移除失效账号后写回，原值备份到本地文件
+       - 多账号条目全部失效 -> 整条 enabled=false
+  4. 企业微信通知：有效、无效都推送（走面板已配置的推送渠道）
+  5. 非面板环境可降级为只读检测（直接读 JD_COOKIE 环境变量 / jdCookies.txt）
+
+用法：
+  python3 jd_ck_check.py                 # 检测 + 禁用 + 通知（默认全开）
+  python3 jd_ck_check.py --dry-run       # 只预览会禁用哪些，不写入、不通知
+  python3 jd_ck_check.py --no-disable    # 只检测 + 通知，不改动环境变量
+  python3 jd_ck_check.py --no-notify     # 不推送通知
+  python3 jd_ck_check.py --json          # JSON 格式报告
+  python3 jd_ck_check.py --quiet         # 只打印失效/异常账号
+
+可选环境变量：
+  JD_COOKIE                  兜底 cookie（非面板模式使用），多账号用 & 分隔
+  JD_CK_CHECK_DELAY          账号间检测间隔秒数，默认 0.3（防风控）
+  JD_CK_CHECK_DISABLE=0      关闭自动禁用（等同 --no-disable）
+  JD_CK_CHECK_NOTIFY=0       关闭通知（等同 --no-notify）
+  JD_CK_CHECK_NOTIFY_CHANNEL 指定通知渠道名或类型，如 wecom_bot / 我的企业微信
+                             不设则用面板默认推送渠道（含你已配好的企业微信）
+  WECOM_WEBHOOK_URL          非面板模式下的企业微信群机器人 webhook（兜底直发）
+
+面板自动注入（无需手动配置）：
+  DAIDAI_API_BASE / DAIDAI_TOKEN / DAIDAI_NOTIFY_URL / DAIDAI_TOKEN
+  DAIDAI_NOTIFY_CHANNEL_ID / DAIDAI_SCRIPTS_DIR
+
+退出码：0=全部有效  1=存在失效/异常  2=未读到任何 cookie
+================================================================================
+"""
+
+import os
+import re
+import sys
+import json
+import time
+import argparse
+from datetime import datetime
+from urllib import request, error
+from urllib.parse import unquote, urlencode
+
+UA = (
+    "Mozilla/5.0 (iPhone; CPU iPhone OS 15_0 like Mac OS X) "
+    "AppleWebKit/605.1.15 (KHTML, like Gecko) Version/15.0 Mobile/15E148 Safari/604.1"
+)
+URL_INFO = "https://me-api.jd.com/user_new/info/GetJDUserInfoUnion"
+URL_LOGIN = "https://plogin.m.jd.com/cgi-bin/ml/islogin"
+BACKUP_FILE = "jd_ck_disabled_backup.jsonl"
+ENV_NAMES = ("JD_COOKIE", "JD_COOKIES")
+
+
+# ==================================================================
+# 一、Cookie 有效性检测（与青龙多账号格式兼容）
+# ==================================================================
+def _http_get(url, cookie, referer, host=None, timeout=12):
+    headers = {
+        "Cookie": cookie,
+        "User-Agent": UA,
+        "Accept": "*/*",
+        "Accept-Language": "zh-cn",
+        "Referer": referer,
+        "Connection": "close",
+    }
+    if host:
+        headers["Host"] = host
+    req = request.Request(url, headers=headers)
+    with request.urlopen(req, timeout=timeout) as resp:
+        return resp.read().decode("utf-8", "ignore")
+
+
+def check_by_info(cookie):
+    """主接口，返回 (status, nickname)；无法判断返回 None。"""
+    try:
+        body = _http_get(
+            URL_INFO, cookie,
+            "https://home.m.jd.com/myJd/newhome.action?sceneval=2&ufc=&",
+            host="me-api.jd.com",
+        )
+        data = json.loads(body)
+    except Exception:
+        return None
+    if not isinstance(data, dict) or "retcode" not in data:
+        return None
+    if str(data.get("retcode")) == "0":
+        nickname = ""
+        try:
+            nickname = data["data"]["userInfo"]["baseInfo"]["nickname"] or ""
+        except Exception:
+            pass
+        if not nickname:
+            m = re.search(r"pt_pin=([^;]+)", cookie) or re.search(r"pin=([^;]+)", cookie)
+            if m:
+                nickname = unquote(m.group(1))
+        return ("valid", nickname)
+    return ("invalid", "")
+
+
+def check_by_login(cookie):
+    """备用接口，返回 (status, nickname)；无法判断返回 None。"""
+    try:
+        body = _http_get(URL_LOGIN, cookie, "https://h5.m.jd.com/", timeout=10)
+    except Exception:
+        return None
+    text = body.strip().strip('"').strip("'")
+    if text == "1":
+        return ("valid", "")
+    if text == "0":
+        return ("invalid", "")
+    return None
+
+
+def check_one(cookie):
+    result = check_by_info(cookie)
+    if result is not None:
+        return result
+    result = check_by_login(cookie)
+    if result is not None:
+        return result
+    return ("unknown", "")
+
+
+def account_name(cookie):
+    m = re.search(r"pt_pin=([^;]+)", cookie) or re.search(r"pin=([^;]+)", cookie)
+    if m:
+        try:
+            return unquote(m.group(1))[:40]
+        except Exception:
+            return m.group(1)[:40]
+    m = re.search(r"(?:pt_key|wskey)=([^;]{0,8})", cookie)
+    return (m.group(1) + "...") if m else "未识别账号"
+
+
+def split_accounts(value):
+    """把一个 JD_COOKIE 值拆成账号列表，保留原始账号片段（& 分隔）。"""
+    parts = re.split(r"[&\n]+", value or "")
+    accounts = []
+    for p in parts:
+        p = p.strip()
+        if not p:
+            continue
+        if "pt_key=" in p or "wskey=" in p:
+            accounts.append(p if p.endswith(";") else p + ";")
+    return accounts
+
+
+def normalize_cookie(part):
+    """确保单个账号片段以分号结尾。"""
+    part = part.strip()
+    return part if part.endswith(";") else part + ";"
+
+
+# ==================================================================
+# 二、呆呆面板 API 客户端
+# ==================================================================
+class DaidaiClient:
+    def __init__(self):
+        self.base = os.environ.get("DAIDAI_API_BASE", "").rstrip("/")
+        self.token = os.environ.get("DAIDAI_TOKEN", "")
+
+    @property
+    def available(self):
+        return bool(self.base and self.token)
+
+    def api(self, method, path, payload=None, timeout=15):
+        data = None if payload is None else json.dumps(payload).encode("utf-8")
+        req = request.Request(self.base + path, data=data, method=method)
+        req.add_header("Authorization", "Bearer " + self.token)
+        if data is not None:
+            req.add_header("Content-Type", "application/json")
+        try:
+            with request.urlopen(req, timeout=timeout) as resp:
+                body = resp.read().decode("utf-8", "ignore")
+        except error.HTTPError as err:
+            detail = err.read().decode("utf-8", "replace")
+            raise RuntimeError("%s %s 失败: %s %s" % (method, path, err.code, detail))
+        return json.loads(body) if body else None
+
+    def list_envs(self, name):
+        query = urlencode({"keyword": name, "all": "1"})
+        result = self.api("GET", "/envs?" + query) or {}
+        # keyword 是模糊匹配，这里按 name 精确过滤
+        return [item for item in (result.get("data") or []) if item.get("name") == name]
+
+    def update_env(self, env_id, **fields):
+        return self.api("PUT", "/envs/%s" % env_id, fields)
+
+    def notify_http(self, title, content, **kwargs):
+        payload = {"title": title, "content": content}
+        payload.update(kwargs)
+        return self.api("POST", "/notifications/send", payload)
+
+
+# ==================================================================
+# 三、通知（有效/无效都发，走面板已配置的企业微信渠道）
+# ==================================================================
+def build_notification(channel):
+    """构造面板通知调用参数。channel 为空则广播到默认推送渠道。"""
+    opts = {}
+    if channel:
+        # 纯数字按渠道 ID，wecom 相关按渠道类型，其余按渠道名
+        if channel.isdigit():
+            opts["channel_id"] = int(channel)
+        elif channel in {"wecom_bot", "wecom_app", "wechatwork", "企业微信", "企微"}:
+            opts["channel_type"] = "wecom_bot" if channel in {"wecom_bot", "wechatwork"} else "wecom_app"
+        else:
+            opts["channel_name"] = channel
+    return opts
+
+
+def send_notify(client, title, content, channel=None):
+    """优先面板内置 notify 模块；失败则回退 HTTP 接口 / 企业微信 webhook。"""
+    sent = []
+
+    # 1) 面板内置 helper（最稳，自动读 DAIDAI_NOTIFY_* 环境变量）
+    try:
+        scripts_dir = os.environ.get("DAIDAI_SCRIPTS_DIR", "")
+        if scripts_dir and scripts_dir not in sys.path:
+            sys.path.insert(0, scripts_dir)
+        import notify as _notify  # type: ignore
+        low = (channel or "").lower()
+        if low in {"wecom_bot", "wechatwork", "企业微信", "企微"}:
+            # 青龙兼容函数，精确发到企业微信机器人渠道
+            _notify.wecom_bot(title, content)
+        elif low == "wecom_app":
+            _notify.wecom_app(title, content)
+        elif channel and channel.isdigit():
+            _notify.send(title, content, channel_id=int(channel))
+        elif channel:
+            _notify.send(title, content, channel_name=channel)
+        else:
+            # 不指定 -> 广播到面板「默认推送」渠道（含你已配好的企业微信）
+            _notify.send(title, content)
+        sent.append("面板 notify 模块")
+    except Exception:
+        pass
+
+    if sent:
+        return sent
+
+    # 2) HTTP 接口（面板内注入了 DAIDAI_TOKEN 时可用）
+    if client.available:
+        try:
+            client.notify_http(title, content, **build_notification(channel))
+            sent.append("HTTP /notifications/send")
+            return sent
+        except Exception:
+            pass
+
+    # 3) 非面板环境：企业微信机器人 webhook 直发
+    webhook = os.environ.get("WECOM_WEBHOOK_URL", "")
+    if webhook:
+        try:
+            payload = {"msgtype": "text", "text": {"content": title + "\n\n" + content}}
+            req = request.Request(
+                webhook,
+                data=json.dumps(payload).encode("utf-8"),
+                headers={"Content-Type": "application/json"},
+                method="POST",
+            )
+            with request.urlopen(req, timeout=15) as resp:
+                resp.read()
+            sent.append("企业微信 webhook")
+        except Exception:
+            pass
+
+    return sent
+
+
+# ==================================================================
+# 四、失效禁用
+# ==================================================================
+def backup_disabled(records):
+    """把被移除/禁用的账号写到本地 jsonl，便于误操作后恢复。"""
+    try:
+        path = os.path.join(os.path.dirname(os.path.abspath(__file__)), BACKUP_FILE)
+        with open(path, "a", encoding="utf-8") as f:
+            for r in records:
+                f.write(json.dumps(r, ensure_ascii=False) + "\n")
+        return path
+    except Exception:
+        return None
+
+
+def apply_disable(client, env_records, dry_run):
+    """
+    对含失效账号的环境变量条目执行禁用。
+    env_records: [{env_id, name, original_value, accounts:[...], invalid:[...]}]
+    返回动作描述列表。
+    """
+    actions = []
+    backup = []
+
+    for rec in env_records:
+        invalid_set = set(rec["invalid"])
+        accounts = rec["accounts"]
+        valid = [a for a in accounts if a not in invalid_set]
+        env_id = rec["env_id"]
+
+        if not valid:
+            # 全部失效 -> 整条禁用，value 保留
+            action = "禁用整条 %s(id=%s)：全部 %d 个账号失效" % (
+                rec["name"], env_id, len(accounts))
+            if not dry_run:
+                try:
+                    client.update_env(env_id, enabled=False)
+                except Exception as exc:
+                    action += " [失败: %s]" % exc
+            actions.append(action)
+            backup.append({
+                "time": datetime.now().isoformat(timespec="seconds"),
+                "action": "disable_env",
+                "env_id": env_id,
+                "name": rec["name"],
+                "value": rec["original_value"],
+            })
+        else:
+            # 部分失效 -> 移除失效账号，写回剩余
+            new_value = "&".join(normalize_cookie(a) for a in valid)
+            action = "更新 %s(id=%s)：移除 %d 个失效，保留 %d 个" % (
+                rec["name"], env_id, len(accounts) - len(valid), len(valid))
+            if not dry_run:
+                try:
+                    client.update_env(env_id, value=new_value, enabled=True)
+                except Exception as exc:
+                    action += " [失败: %s]" % exc
+            actions.append(action)
+            backup.append({
+                "time": datetime.now().isoformat(timespec="seconds"),
+                "action": "remove_invalid",
+                "env_id": env_id,
+                "name": rec["name"],
+                "original_value": rec["original_value"],
+                "new_value": new_value,
+                "removed": [a for a in accounts if a in invalid_set],
+            })
+
+    if backup and not dry_run:
+        backup_disabled(backup)
+    return actions
+
+
+# ==================================================================
+# 五、主流程
+# ==================================================================
+def collect_panel_envs(client):
+    """从面板 API 收集所有 JD_COOKIE 条目，返回待处理列表。"""
+    records = []
+    seen_ids = set()
+    for name in ENV_NAMES:
+        for item in client.list_envs(name):
+            env_id = item.get("id")
+            if env_id in seen_ids or not item.get("enabled", True):
+                continue
+            seen_ids.add(env_id)
+            accounts = split_accounts(item.get("value", ""))
+            if accounts:
+                records.append({
+                    "env_id": env_id,
+                    "name": item.get("name"),
+                    "original_value": item.get("value", ""),
+                    "enabled": item.get("enabled", True),
+                    "accounts": accounts,
+                })
+    return records
+
+
+def collect_fallback_envs():
+    """非面板模式：从环境变量或本地文件读取。"""
+    raw = (os.environ.get("JD_COOKIE") or os.environ.get("JD_COOKIES") or "").strip()
+    if not raw:
+        path = os.path.join(os.path.dirname(os.path.abspath(__file__)), "jdCookies.txt")
+        if os.path.exists(path):
+            with open(path, "r", encoding="utf-8", errors="ignore") as f:
+                raw = f.read()
+    accounts = split_accounts(raw)
+    if not accounts:
+        return []
+    return [{
+        "env_id": "local",
+        "name": "JD_COOKIE(本地)",
+        "original_value": raw,
+        "enabled": True,
+        "accounts": accounts,
+    }]
+
+
+def build_report(results, total, actions, mode):
+    valid = [r for r in results if r["status"] == "valid"]
+    invalid = [r for r in results if r["status"] == "invalid"]
+    unknown = [r for r in results if r["status"] == "unknown"]
+    lines = [
+        "京东 Cookie 检测报告",
+        "时间：%s" % datetime.now().strftime("%Y-%m-%d %H:%M:%S"),
+        "来源：%s" % ("呆呆面板环境变量" if mode == "panel" else "本地环境变量/文件"),
+        "账号总数：%d" % total,
+        "✅ 有效：%d" % len(valid),
+        "❌ 失效：%d" % len(invalid),
+        "⚠️ 异常：%d" % len(unknown),
+        "",
+    ]
+    if valid:
+        lines.append("【有效账号】")
+        for r in valid:
+            nick = (" (%s)" % r["nickname"]) if r["nickname"] else ""
+            lines.append("  ✅ %s%s" % (r["name"], nick))
+        lines.append("")
+    if invalid:
+        lines.append("【失效账号】")
+        for r in invalid:
+            lines.append("  ❌ %s" % r["name"])
+        lines.append("")
+    if unknown:
+        lines.append("【检测异常】")
+        for r in unknown:
+            lines.append("  ⚠️ %s" % r["name"])
+        lines.append("")
+    if actions:
+        lines.append("【禁用动作】")
+        for a in actions:
+            lines.append("  · " + a)
+        lines.append("")
+    if invalid or unknown:
+        lines.append("请重新获取 Cookie 并在面板更新。")
+    return "\n".join(lines), valid, invalid, unknown
+
+
+def main():
+    parser = argparse.ArgumentParser(description="京东 Cookie 检测 + 失效禁用 + 企业微信通知")
+    parser.add_argument("--json", action="store_true", help="JSON 格式输出")
+    parser.add_argument("--quiet", action="store_true", help="仅输出失效/异常账号")
+    parser.add_argument("--valid-only", action="store_true", help="仅输出有效 cookie 字符串")
+    parser.add_argument("--dry-run", action="store_true", help="只预览，不禁用、不通知")
+    parser.add_argument("--no-disable", action="store_true", help="不改动环境变量")
+    parser.add_argument("--no-notify", action="store_true", help="不推送通知")
+    args = parser.parse_args()
+
+    client = DaidaiClient()
+    mode = "panel" if client.available else "local"
+
+    try:
+        delay = float(os.environ.get("JD_CK_CHECK_DELAY", "0.3"))
+    except ValueError:
+        delay = 0.3
+
+    # 收集待检测的环境变量条目
+    if mode == "panel":
+        try:
+            env_records = collect_panel_envs(client)
+        except Exception as exc:
+            print("❌ 读取面板环境变量失败：%s" % exc)
+            return 2
+    else:
+        env_records = collect_fallback_envs()
+
+    if not env_records:
+        msg = "未读取到 JD_COOKIE：请在面板「环境变量」配置 JD_COOKIE，或放 jdCookies.txt 到脚本目录"
+        print(json.dumps({"error": msg}, ensure_ascii=False) if args.json else "❌ " + msg)
+        return 2
+
+    # 逐账号检测
+    results = []
+    flat = []
+    for rec in env_records:
+        for account in rec["accounts"]:
+            flat.append((rec, account))
+
+    for idx, (rec, account) in enumerate(flat):
+        name = account_name(account)
+        status, nickname = check_one(account)
+        results.append({
+            "index": idx + 1,
+            "name": name,
+            "nickname": nickname,
+            "status": status,
+            "cookie": account,
+            "env_id": rec["env_id"],
+        })
+        if idx < len(flat) - 1 and delay > 0:
+            time.sleep(delay)
+
+    invalid = [r for r in results if r["status"] == "invalid"]
+
+    # 执行禁用
+    actions = []
+    want_disable = (
+        not args.no_disable
+        and os.environ.get("JD_CK_CHECK_DISABLE", "1").strip().lower() not in ("0", "false", "off")
+        and mode == "panel"
+    )
+    if invalid and want_disable:
+        by_env = {}
+        for r in invalid:
+            by_env.setdefault(r["env_id"], []).append(r["cookie"])
+        targets = []
+        for rec in env_records:
+            bad = by_env.get(rec["env_id"], [])
+            if bad:
+                targets.append({
+                    "env_id": rec["env_id"],
+                    "name": rec["name"],
+                    "original_value": rec["original_value"],
+                    "accounts": rec["accounts"],
+                    "invalid": bad,
+                })
+        actions = apply_disable(client, targets, dry_run=args.dry_run)
+
+    # 构造报告 + 通知
+    report, valid_list, invalid_list, unknown_list = build_report(
+        results, len(flat), actions, mode)
+
+    if args.valid_only:
+        for r in results:
+            if r["status"] == "valid":
+                print(r["cookie"])
+    elif args.json:
+        out = {
+            "total": len(flat),
+            "valid": len(valid_list),
+            "invalid": len(invalid_list),
+            "unknown": len(unknown_list),
+            "mode": mode,
+            "results": [
+                {k: r[k] for k in ("index", "name", "nickname", "status", "env_id")}
+                for r in results
+            ],
+            "actions": actions,
+        }
+        print(json.dumps(out, ensure_ascii=False, indent=2))
+    else:
+        print("=" * 56)
+        print(report)
+        print("=" * 56)
+
+    # 通知：有效/无效都推（用户明确要求）
+    want_notify = (
+        not args.no_notify
+        and not args.dry_run
+        and os.environ.get("JD_CK_CHECK_NOTIFY", "1").strip().lower() not in ("0", "false", "off")
+    )
+    if want_notify:
+        if invalid_list or unknown_list:
+            title = "❌ 京东Cookie检测：%d 失效 / %d 异常" % (len(invalid_list), len(unknown_list))
+        else:
+            title = "✅ 京东Cookie检测：%d 个账号全部有效" % len(valid_list)
+        channel = os.environ.get("JD_CK_CHECK_NOTIFY_CHANNEL", "").strip()
+        sent_via = send_notify(client, title, report, channel=channel)
+        if sent_via:
+            print("[通知] 已发送：" + "、".join(sent_via))
+        else:
+            print("[通知] 未发送：无可用通知渠道")
+
+    return 1 if (invalid_list or unknown_list) else 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())
