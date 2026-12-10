@@ -62,6 +62,12 @@ UA = (
     "Mozilla/5.0 (iPhone; CPU iPhone OS 15_0 like Mac OS X) "
     "AppleWebKit/605.1.15 (KHTML, like Gecko) Version/15.0 Mobile/15E148 Safari/604.1"
 )
+# islogin 接口用 jdapp UA（与 faker2/jd_CheckCK.js 一致），机房 IP 上更不容易被风控
+UA_JDAPP = (
+    "jdapp;iPhone;10.1.2;15.0;network/wifi;"
+    "Mozilla/5.0 (iPhone; CPU iPhone OS 15_0 like Mac OS X) "
+    "AppleWebKit/605.1.15 (KHTML, like Gecko) Mobile/15E148;supportJDSHWK/1"
+)
 URL_INFO = "https://me-api.jd.com/user_new/info/GetJDUserInfoUnion"
 URL_LOGIN = "https://plogin.m.jd.com/cgi-bin/ml/islogin"
 BACKUP_FILE = "jd_ck_disabled_backup.jsonl"
@@ -109,10 +115,10 @@ def save_fail_state(state):
 # ==================================================================
 # 一、Cookie 有效性检测（与青龙多账号格式兼容）
 # ==================================================================
-def _http_get(url, cookie, referer, host=None, timeout=12):
+def _http_get(url, cookie, referer, host=None, timeout=12, ua=None):
     headers = {
         "Cookie": cookie,
-        "User-Agent": UA,
+        "User-Agent": ua or UA,
         "Accept": "*/*",
         "Accept-Language": "zh-cn",
         "Referer": referer,
@@ -176,7 +182,7 @@ def check_by_info(cookie):
 def check_by_login(cookie):
     """备用接口 islogin，返回 (status, nickname)；无法判断返回 None。"""
     try:
-        body = _http_get(URL_LOGIN, cookie, "https://h5.m.jd.com/", timeout=10)
+        body = _http_get(URL_LOGIN, cookie, "https://h5.m.jd.com/", timeout=10, ua=UA_JDAPP)
         _dbg("islogin 原始返回: %s" % body[:200])
     except Exception as e:
         _dbg("islogin 请求异常: %s" % e)
