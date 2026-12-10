@@ -14,15 +14,34 @@
 - 企业微信通知：有效、无效都推送（走面板已配置的推送渠道）
 - 退出码：`0` 全有效 / `1` 有失效或异常 / `2` 未读到 Cookie
 
-## 呆呆面板订阅配置
+## 呆呆面板订阅配置（一键复制）
 
-在「订阅管理」新建订阅：
+在面板「订阅管理」→「新建订阅」，把下面这一行**直接复制到「仓库地址」输入框**：
 
-- **仓库地址**：`https://github.com/caodapengrom/jd-ck-check`
-- **白名单**：`jd_ck_check.py`
-- 脚本头部已声明 `# cron: 0 8 * * *`（每天 08:00），拉取后会自动建成定时任务
+```
+https://github.com/caodapengrom/jd-ck-check
+```
 
-拉下来的脚本默认会执行「检测 + 禁用 + 通知」。
+对应的其他字段：
+
+| 字段 | 填写内容 |
+|---|---|
+| 仓库地址（订阅链接） | `https://github.com/caodapengrom/jd-ck-check` |
+| 白名单 | `jd_ck_check.py` |
+| 同步频率（Cron） | `0 8 * * *`（可选，每天同步一次） |
+
+> 仓库是公开的，**无需填 Token / SSH Key**，认证方式保持默认即可。
+
+脚本头部已声明 `# cron: 0 8 * * *`（每天 08:00），拉取后会自动建成定时任务，默认执行「检测 + 禁用 + 通知」。
+
+<details>
+<summary>手动下载直链（不走订阅时用）</summary>
+
+```
+https://raw.githubusercontent.com/caodapengrom/jd-ck-check/main/jd_ck_check.py
+```
+
+</details>
 
 ## 手动运行
 
