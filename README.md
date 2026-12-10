@@ -10,6 +10,7 @@
 - 逐账号双接口校验有效性：`me-api.jd.com/GetJDUserInfoUnion` 主接口 + `plogin.m.jd.com/islogin` 备用接口
 - 失效判定（双保险，避免把有效 Cookie 误禁用）：
   - 双接口交叉验证：`me-api` + `islogin`，任一接口判有效即视为有效，仅两个接口都确认失效才判失效
+    - 判定标准与 [faker2/jd_CheckCK.js](https://github.com/shufflewzc/faker2) 一致：`islogin == "1"` 有效、`"0"` 失效；`islogin` 用 jdapp UA（同 faker2），机房 IP 更稳
   - 连续失效确认：需连续 2 次判失效才真正禁用（首次只记录不禁用），抗机房 IP 临时风控误判
 - 失效自动禁用（通过面板 API）：
   - 多账号条目部分失效 → 移除失效账号后写回，原值备份到本地 `jd_ck_disabled_backup.jsonl`
