@@ -8,7 +8,9 @@
 
 能力：
   1. 通过面板 API 读取所有 JD_COOKIE 环境变量（兼容青龙多账号 & 分隔格式）
-  2. 逐账号双接口交叉校验（GetJDUserInfoUnion 主 + islogin 备）：
+     - 已禁用条目同样读取，但不发送检测请求；仅在报告/通知中标注列出
+     - 已禁用账号不参与统计、不触发禁用动作、不计入连续失效计数
+  2. 对启用中的账号逐账号双接口交叉校验（GetJDUserInfoUnion 主 + islogin 备）：
        任一接口判有效即视为有效；仅当两个接口都明确失效才判失效；
        网络异常/风控导致的无法判断一律记为「异常」，绝不禁用（防误杀）
   3. 失效账号自动禁用（双保险，避免误杀有效 pt_key）：
@@ -18,7 +20,7 @@
        - 多账号条目部分失效 -> 移除失效账号后写回，原值备份到本地文件
        - 多账号条目全部失效 -> 整条 enabled=false
        - 网络异常/风控导致的"无法判断"一律记为异常，绝不禁用
-  4. 企业微信通知：有效、无效都推送（走面板已配置的推送渠道）
+  4. 企业微信通知：有效、无效、已禁用都推送（走面板已配置的推送渠道）
   5. 非面板环境可降级为只读检测（直接读 JD_COOKIE 环境变量 / jdCookies.txt）
 
 用法：
@@ -449,25 +451,38 @@ def apply_disable(client, env_records, dry_run):
 # ==================================================================
 # 五、主流程
 # ==================================================================
+def _is_enabled(value):
+    """面板 enabled 字段可能是 bool / 0-1 / 字符串，统一判定。缺失视为启用。"""
+    if value is None:
+        return True
+    if isinstance(value, str):
+        return value.strip().lower() not in ("0", "false", "off", "no", "disabled", "禁用")
+    return bool(value)
+
+
 def collect_panel_envs(client):
-    """从面板 API 收集所有 JD_COOKIE 条目，返回待处理列表。"""
+    """从面板 API 收集所有 JD_COOKIE 条目（含已禁用），返回待处理列表。"""
     records = []
     seen_ids = set()
     for name in ENV_NAMES:
         for item in client.list_envs(name):
             env_id = item.get("id")
-            if env_id in seen_ids or not item.get("enabled", True):
+            if env_id in seen_ids:
                 continue
             seen_ids.add(env_id)
             accounts = split_accounts(item.get("value", ""))
             if accounts:
+                enabled = _is_enabled(item.get("enabled"))
                 records.append({
                     "env_id": env_id,
                     "name": item.get("name"),
                     "original_value": item.get("value", ""),
-                    "enabled": item.get("enabled", True),
+                    "enabled": enabled,
                     "accounts": accounts,
                 })
+    if DEBUG:
+        off = [r["name"] for r in records if not r["enabled"]]
+        _dbg("读取到 %d 条环境变量，其中已禁用 %d 条：%s" % (len(records), len(off), off))
     return records
 
 
@@ -495,6 +510,7 @@ def build_report(results, total, actions, mode):
     valid = [r for r in results if r["status"] == "valid"]
     invalid = [r for r in results if r["status"] == "invalid"]
     unknown = [r for r in results if r["status"] == "unknown"]
+    disabled = [r for r in results if r["status"] == "disabled"]
     lines = [
         "京东 Cookie 检测报告",
         "时间：%s" % datetime.now().strftime("%Y-%m-%d %H:%M:%S"),
@@ -503,6 +519,7 @@ def build_report(results, total, actions, mode):
         "✅ 有效：%d" % len(valid),
         "❌ 失效：%d" % len(invalid),
         "⚠️ 异常：%d" % len(unknown),
+        "🔒 已禁用(未检测)：%d" % len(disabled),
         "",
     ]
     if valid:
@@ -526,6 +543,14 @@ def build_report(results, total, actions, mode):
         for r in unknown:
             lines.append("  ⚠️ %s" % r["name"])
         lines.append("")
+    if disabled:
+        lines.append("【已禁用账号（未检测，仅列出）】")
+        for r in disabled:
+            env = ""
+            if r.get("env_name"):
+                env = "（环境变量 %s, id=%s）" % (r["env_name"], r["env_id"])
+            lines.append("  🔒 %s%s" % (r["name"], env))
+        lines.append("")
     if actions:
         lines.append("【禁用动作】")
         for a in actions:
@@ -535,7 +560,9 @@ def build_report(results, total, actions, mode):
         lines.append("说明：仅「双接口确认失效」且「连续失效达阈值」才禁用；首次判失效只记录不禁用。")
     if unknown:
         lines.append("异常账号多为网络抖动/风控，未做禁用；可用 --debug 查看接口原始返回。")
-    return "\n".join(lines), valid, invalid, unknown
+    if disabled:
+        lines.append("已禁用账号已在面板停用：本次未检测、不参与统计、不触发禁用；如需检测请先在面板启用该环境变量。")
+    return "\n".join(lines), valid, invalid, unknown, disabled
 
 
 def main():
@@ -584,7 +611,13 @@ def main():
 
     for idx, (rec, account) in enumerate(flat):
         name = account_name(account)
-        status, nickname = check_one(account)
+        enabled = rec.get("enabled", True)
+        if enabled:
+            status, nickname = check_one(account)
+        else:
+            # 已禁用的环境变量条目：照常读取，但不发检测请求；只在报告/通知里列出
+            status, nickname = "disabled", ""
+            _dbg("%s 所在环境变量已禁用，跳过检测" % name)
         results.append({
             "index": idx + 1,
             "name": name,
@@ -592,12 +625,15 @@ def main():
             "status": status,
             "cookie": account,
             "env_id": rec["env_id"],
+            "env_name": rec.get("name"),
+            "enabled": enabled,
         })
-        if idx < len(flat) - 1 and delay > 0:
+        if enabled and idx < len(flat) - 1 and delay > 0:
             time.sleep(delay)
 
     invalid = [r for r in results if r["status"] == "invalid"]
     valid = [r for r in results if r["status"] == "valid"]
+    disabled = [r for r in results if r["status"] == "disabled"]   # 已禁用，未检测
 
     # —— 连续失效确认：只有连续 N 次被判失效才真正禁用 ——
     # 阈值默认 2（即首次判失效只记一次、不禁用；下次仍失效才禁用）。
@@ -607,6 +643,9 @@ def main():
     except ValueError:
         threshold = 2
     state = load_fail_state()
+    # 已禁用的账号清掉历史失效计数，避免将来在面板重新启用时被旧计数立即禁用
+    for r in disabled:
+        state.pop(account_key(r["cookie"]), None)
     pending = []      # 本轮失效但未达阈值，暂不禁用
     confirmed = []    # 连续失效已达阈值，可以禁用
     for r in invalid:
@@ -625,7 +664,7 @@ def main():
         key = account_key(r["cookie"])
         if key in state:
             state.pop(key, None)
-    if invalid or valid:
+    if invalid or valid or disabled:
         save_fail_state(state)
 
     # 执行禁用（仅对连续失效达阈值的账号）
@@ -653,7 +692,7 @@ def main():
         actions = apply_disable(client, targets, dry_run=args.dry_run)
 
     # 构造报告 + 通知
-    report, valid_list, invalid_list, unknown_list = build_report(
+    report, valid_list, invalid_list, unknown_list, disabled_list = build_report(
         results, len(flat), actions, mode)
 
     if args.valid_only:
@@ -666,10 +705,11 @@ def main():
             "valid": len(valid_list),
             "invalid": len(invalid_list),
             "unknown": len(unknown_list),
+            "disabled": len(disabled_list),
             "mode": mode,
             "results": [
                 dict(
-                    {k: r.get(k) for k in ("index", "name", "nickname", "status", "env_id")},
+                    {k: r.get(k) for k in ("index", "name", "nickname", "status", "env_id", "enabled")},
                     **({"fail_count": r["fail_count"], "threshold": r["threshold"]}
                        if r["status"] == "invalid" else {})
                 )
@@ -694,6 +734,8 @@ def main():
             title = "❌ 京东Cookie检测：%d 失效 / %d 异常" % (len(invalid_list), len(unknown_list))
         else:
             title = "✅ 京东Cookie检测：%d 个账号全部有效" % len(valid_list)
+        if disabled_list:
+            title += "（另 %d 个已禁用未检测）" % len(disabled_list)
         channel = os.environ.get("JD_CK_CHECK_NOTIFY_CHANNEL", "").strip()
         sent_via = send_notify(client, title, report, channel=channel)
         if sent_via:
